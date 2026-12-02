@@ -1,0 +1,449 @@
+name: Build Android AVIF Encoder (SVT-AV1)
+
+# مسیر فایل در ریپو:  .github/workflows/build-android-avif.yml
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  SVTAV1_VERSION: v3.0.2
+  LIBAVIF_VERSION: v1.2.1
+  ABI: arm64-v8a
+  API_LEVEL: 28
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config git
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" > /dev/null
+
+      - name: Cache native libs
+        id: cache-native
+        uses: actions/cache@v4
+        with:
+          path: native-out
+          key: native-static-${{ env.SVTAV1_VERSION }}-${{ env.LIBAVIF_VERSION }}-${{ env.ABI }}-v2
+
+      - name: Build SVT-AV1
+        if: steps.cache-native.outputs.cache-hit != 'true'
+        run: |
+          NDK="$ANDROID_NDK_LATEST_HOME"
+          PREFIX="$GITHUB_WORKSPACE/native-out"
+          git clone --depth 1 --branch "$SVTAV1_VERSION" https://gitlab.com/AOMediaCodec/SVT-AV1.git
+          cmake -S SVT-AV1 -B SVT-AV1/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=$ABI \
+            -DANDROID_PLATFORM=android-$API_LEVEL \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_APPS=OFF \
+            -DBUILD_DEC=OFF \
+            -DBUILD_TESTING=OFF
+          cmake --build SVT-AV1/build
+          cmake --install SVT-AV1/build
+
+      - name: Build libavif
+        if: steps.cache-native.outputs.cache-hit != 'true'
+        run: |
+          NDK="$ANDROID_NDK_LATEST_HOME"
+          PREFIX="$GITHUB_WORKSPACE/native-out"
+          git clone --depth 1 --branch "$LIBAVIF_VERSION" https://github.com/AOMediaCodec/libavif.git
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          cmake -S libavif -B libavif/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=$ABI \
+            -DANDROID_PLATFORM=android-$API_LEVEL \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH="$PREFIX" \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DAVIF_CODEC_SVT=SYSTEM \
+            -DAVIF_CODEC_AOM=OFF \
+            -DAVIF_CODEC_DAV1D=OFF \
+            -DAVIF_LIBYUV=OFF \
+            -DAVIF_LIBSHARPYUV=OFF \
+            -DAVIF_BUILD_APPS=OFF \
+            -DAVIF_BUILD_TESTS=OFF
+          cmake --build libavif/build
+          cmake --install libavif/build
+
+      - name: Generate Android project files
+        run: |
+          mkdir -p app/src/main/cpp/third_party/native
+          mkdir -p app/src/main/java/com/example/avifenc
+
+          cp -r native-out/lib native-out/include app/src/main/cpp/third_party/native/
+          ls app/src/main/cpp/third_party/native/lib
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AvifEncoder"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.example.avifenc'
+              compileSdk 34
+
+              def ndkEnv = System.getenv("ANDROID_NDK_LATEST_HOME")
+              if (ndkEnv) { ndkVersion new File(ndkEnv).name }
+
+              defaultConfig {
+                  applicationId "com.example.avifenc"
+                  minSdk 28
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path "src/main/cpp/CMakeLists.txt"
+                      version "3.22.1"
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="AVIF Encoder"
+                  android:largeHeap="true"
+                  android:theme="@style/Theme.AppCompat.DayNight.DarkActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/cpp/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(avifjni C CXX)
+
+          set(NATIVE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/native)
+
+          add_library(avif STATIC IMPORTED)
+          set_target_properties(avif PROPERTIES IMPORTED_LOCATION ${NATIVE}/lib/libavif.a)
+
+          add_library(svtav1 STATIC IMPORTED)
+          set_target_properties(svtav1 PROPERTIES IMPORTED_LOCATION ${NATIVE}/lib/libSvtAv1Enc.a)
+
+          add_library(avifjni SHARED avif_jni.cpp)
+          target_include_directories(avifjni PRIVATE ${NATIVE}/include)
+          target_link_options(avifjni PRIVATE -Wl,-z,max-page-size=16384)
+          target_link_libraries(avifjni avif svtav1 jnigraphics log m)
+          EOF
+
+          cat > app/src/main/cpp/avif_jni.cpp <<'EOF'
+          #include <jni.h>
+          #include <android/bitmap.h>
+          #include <avif/avif.h>
+
+          extern "C" JNIEXPORT jbyteArray JNICALL
+          Java_com_example_avifenc_AvifEncoder_encode(
+                  JNIEnv* env, jobject, jobject bitmap,
+                  jint crf, jint speed, jboolean tenBit, jboolean lossless,
+                  jint threads, jboolean hasAlpha) {
+
+              AndroidBitmapInfo info;
+              if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+                  info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+                  return nullptr;
+              }
+              void* px = nullptr;
+              if (AndroidBitmap_lockPixels(env, bitmap, &px) != ANDROID_BITMAP_RESULT_SUCCESS) {
+                  return nullptr;
+              }
+
+              avifPixelFormat fmt = lossless ? AVIF_PIXEL_FORMAT_YUV444 : AVIF_PIXEL_FORMAT_YUV420;
+              avifImage* image = avifImageCreate(info.width, info.height, tenBit ? 10 : 8, fmt);
+              if (!image) {
+                  AndroidBitmap_unlockPixels(env, bitmap);
+                  return nullptr;
+              }
+              image->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
+              image->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
+              if (lossless) {
+                  image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_IDENTITY;
+                  image->yuvRange = AVIF_RANGE_FULL;
+              } else {
+                  image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT709;
+              }
+
+              avifRGBImage rgb;
+              avifRGBImageSetDefaults(&rgb, image);
+              rgb.format = hasAlpha ? AVIF_RGB_FORMAT_RGBA : AVIF_RGB_FORMAT_RGBX;
+              rgb.depth = 8;
+              rgb.pixels = reinterpret_cast<uint8_t*>(px);
+              rgb.rowBytes = info.stride;
+              rgb.alphaPremultiplied = hasAlpha ? AVIF_TRUE : AVIF_FALSE;
+
+              avifResult r = avifImageRGBToYUV(image, &rgb);
+              AndroidBitmap_unlockPixels(env, bitmap);
+              if (r != AVIF_RESULT_OK) {
+                  avifImageDestroy(image);
+                  return nullptr;
+              }
+
+              avifEncoder* enc = avifEncoderCreate();
+              enc->codecChoice = AVIF_CODEC_CHOICE_SVT;
+              enc->speed = speed;
+              enc->maxThreads = threads;
+              if (lossless) {
+                  enc->quality = AVIF_QUALITY_LOSSLESS;
+                  enc->qualityAlpha = AVIF_QUALITY_LOSSLESS;
+              } else {
+                  enc->minQuantizer = crf;
+                  enc->maxQuantizer = crf;
+                  enc->minQuantizerAlpha = 0;
+                  enc->maxQuantizerAlpha = 0;
+              }
+
+              avifRWData out = AVIF_DATA_EMPTY;
+              r = avifEncoderWrite(enc, image, &out);
+
+              jbyteArray result = nullptr;
+              if (r == AVIF_RESULT_OK) {
+                  result = env->NewByteArray(static_cast<jsize>(out.size));
+                  env->SetByteArrayRegion(result, 0, static_cast<jsize>(out.size),
+                                          reinterpret_cast<const jbyte*>(out.data));
+              }
+              avifRWDataFree(&out);
+              avifEncoderDestroy(enc);
+              avifImageDestroy(image);
+              return result;
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/avifenc/MainActivity.kt <<'EOF'
+          package com.example.avifenc
+
+          import android.graphics.Bitmap
+          import android.graphics.ColorSpace
+          import android.graphics.ImageDecoder
+          import android.net.Uri
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+
+          object AvifEncoder {
+              init { System.loadLibrary("avifjni") }
+
+              external fun encode(
+                  bitmap: Bitmap, crf: Int, speed: Int, tenBit: Boolean,
+                  lossless: Boolean, threads: Int, hasAlpha: Boolean
+              ): ByteArray?
+          }
+
+          class MainActivity : AppCompatActivity() {
+
+              private var bitmap: Bitmap? = null
+              private lateinit var status: TextView
+              private lateinit var convertBtn: Button
+              private lateinit var crfBar: SeekBar
+              private lateinit var presetBar: SeekBar
+              private lateinit var threadsBar: SeekBar
+              private lateinit var tenBitBox: CheckBox
+              private lateinit var losslessBox: CheckBox
+
+              private val pick = registerForActivityResult(
+                  ActivityResultContracts.GetContent()
+              ) { uri -> if (uri != null) loadImage(uri) }
+
+              private val save = registerForActivityResult(
+                  ActivityResultContracts.CreateDocument("image/avif")
+              ) { uri -> if (uri != null) encodeTo(uri) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+
+                  val pickBtn = Button(this).apply { text = "انتخاب عکس" }
+                  pickBtn.setOnClickListener { pick.launch("image/*") }
+                  root.addView(pickBtn)
+
+                  crfBar = addSlider(root, "CRF (کمتر = کیفیت بیشتر)", 0, 63, 30)
+                  presetBar = addSlider(root, "Preset (0 کندتر/بهتر، 10 سریع‌تر)", 0, 10, 6)
+                  threadsBar = addSlider(root, "تعداد رشته‌ها", 1, 8, 8)
+
+                  tenBitBox = CheckBox(this).apply { text = "AVIF ده‌بیتی (10-bit)" }
+                  losslessBox = CheckBox(this).apply { text = "Lossless" }
+                  losslessBox.setOnCheckedChangeListener { _, checked -> crfBar.isEnabled = !checked }
+                  root.addView(tenBitBox)
+                  root.addView(losslessBox)
+
+                  convertBtn = Button(this).apply { text = "تبدیل به AVIF"; isEnabled = false }
+                  convertBtn.setOnClickListener { save.launch("image.avif") }
+                  root.addView(convertBtn)
+
+                  status = TextView(this).apply { setPadding(0, pad, 0, 0) }
+                  root.addView(status)
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              private fun addSlider(
+                  root: LinearLayout, title: String, min: Int, max: Int, init: Int
+              ): SeekBar {
+                  val label = TextView(this)
+                  val bar = SeekBar(this)
+                  bar.max = max - min
+                  bar.progress = init - min
+                  fun update() { label.text = "$title: ${bar.progress + min}" }
+                  update()
+                  bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) = update()
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  root.addView(label)
+                  root.addView(bar)
+                  return bar
+              }
+
+              private fun loadImage(uri: Uri) {
+                  status.text = "در حال بارگذاری…"
+                  Thread {
+                      try {
+                          val src = ImageDecoder.createSource(contentResolver, uri)
+                          var bmp = ImageDecoder.decodeBitmap(src) { dec, _, _ ->
+                              dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                              dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+                          }
+                          if (bmp.config != Bitmap.Config.ARGB_8888) {
+                              bmp = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                          }
+                          bitmap = bmp
+                          runOnUiThread {
+                              status.text = "عکس بارگذاری شد: ${bmp.width}×${bmp.height}"
+                              convertBtn.isEnabled = true
+                          }
+                      } catch (e: Throwable) {
+                          runOnUiThread { status.text = "خطا در بارگذاری: ${e.message}" }
+                      }
+                  }.start()
+              }
+
+              private fun encodeTo(uri: Uri) {
+                  val bmp = bitmap ?: return
+                  val crf = crfBar.progress
+                  val speed = presetBar.progress
+                  val threads = threadsBar.progress + 1
+                  val tenBit = tenBitBox.isChecked
+                  val lossless = losslessBox.isChecked
+                  convertBtn.isEnabled = false
+                  status.text = "در حال فشرده‌سازی…"
+
+                  Thread {
+                      try {
+                          val t0 = System.currentTimeMillis()
+                          val bytes = AvifEncoder.encode(
+                              bmp, crf, speed, tenBit, lossless, threads, bmp.hasAlpha()
+                          )
+                          if (bytes == null) {
+                              runOnUiThread { status.text = "انکود ناموفق بود." }
+                          } else {
+                              contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                              val sec = (System.currentTimeMillis() - t0) / 1000.0
+                              runOnUiThread {
+                                  status.text = "ذخیره شد: ${bytes.size / 1024} KB در ${"%.1f".format(sec)} ثانیه"
+                              }
+                          }
+                      } catch (e: Throwable) {
+                          runOnUiThread { status.text = "خطا: ${e.message}" }
+                      } finally {
+                          runOnUiThread { convertBtn.isEnabled = true }
+                      }
+                  }.start()
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --console=plain
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: avif-encoder-apk
+          path: app/build/outputs/apk/debug/*.apk
